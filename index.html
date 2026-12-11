@@ -18,16 +18,8 @@
       padding: 16px;
       overflow-x: hidden;
     }
-    h1 {
-      font-size: 1.5rem;
-      font-weight: 600;
-      margin-bottom: 4px;
-    }
-    .subtitle {
-      color: #888;
-      font-size: 0.9rem;
-      margin-bottom: 20px;
-    }
+    h1 { font-size: 1.5rem; font-weight: 600; margin-bottom: 4px; }
+    .subtitle { color: #888; font-size: 0.9rem; margin-bottom: 20px; }
     .tuner {
       width: 100%;
       max-width: 380px;
@@ -44,11 +36,7 @@
       margin: 8px 0 2px;
       transition: color 0.15s;
     }
-    .octave {
-      font-size: 1.3rem;
-      color: #666;
-      vertical-align: super;
-    }
+    .octave { font-size: 1.3rem; color: #666; vertical-align: super; }
     .frequency {
       font-size: 1.05rem;
       color: #888;
@@ -123,11 +111,7 @@
       background: #1f3a2a;
       color: #4ade80;
     }
-    .controls {
-      display: flex;
-      gap: 12px;
-      justify-content: center;
-    }
+    .controls { display: flex; gap: 12px; justify-content: center; }
     button.main {
       background: #4ade80;
       color: #000;
@@ -138,10 +122,7 @@
       font-weight: 600;
       cursor: pointer;
     }
-    button.main.stop {
-      background: #f87171;
-      color: #fff;
-    }
+    button.main.stop { background: #f87171; color: #fff; }
     .in-tune { color: #4ade80; }
     .sharp { color: #fbbf24; }
     .flat { color: #60a5fa; }
@@ -208,11 +189,10 @@
   </div>
 
   <p class="hint">
-    Best results in a quiet room. Hold the guitar close to the mic.
+    Pluck cleanly and wait a moment — the tuner now focuses on the stable part of the note.
   </p>
 
   <script>
-    // ========== TUNINGS ==========
     const TUNINGS = {
       standard: [
         { name: "E", octave: 2, freq: 82.41 },
@@ -273,13 +253,15 @@
       dadgad: "DADGAD"
     };
 
-    // ========== STATE ==========
     let currentNotes = TUNINGS.standard;
-    let targetNote = null;          // null = auto
-    let lockedNote = null;          // auto-lock
+    let targetNote = null;
+    let lockedNote = null;
     let lockUntil = 0;
     let smoothedCents = 0;
     let recentPitches = [];
+    let lastStrongSignalTime = 0;
+    let stablePitch = -1;
+    let framesSincePluck = 0;
 
     const noteEl = document.getElementById("note");
     const freqEl = document.getElementById("freq");
@@ -297,7 +279,6 @@
     let rafId = null;
     let isRunning = false;
 
-    // ========== INIT ==========
     if (!window.isSecureContext) {
       secureWarning.style.display = "block";
       statusEl.textContent = "Microphone blocked (not HTTPS)";
@@ -342,7 +323,6 @@
       else start();
     });
 
-    // ========== AUDIO ==========
     async function start() {
       if (!window.isSecureContext) {
         statusEl.innerHTML = "❌ Microphone requires HTTPS.";
@@ -363,7 +343,7 @@
         audioContext = new (window.AudioContext || window.webkitAudioContext)();
         const source = audioContext.createMediaStreamSource(mediaStream);
         analyser = audioContext.createAnalyser();
-        analyser.fftSize = 4096;          // higher resolution
+        analyser.fftSize = 4096;
         source.connect(analyser);
 
         isRunning = true;
@@ -399,9 +379,10 @@
       needle.style.background = "#fff";
       recentPitches = [];
       lockedNote = null;
+      stablePitch = -1;
+      framesSincePluck = 0;
     }
 
-    // ========== PITCH DETECTION (improved) ==========
     function autoCorrelate(buf, sampleRate) {
       const SIZE = buf.length;
       let rms = 0;
@@ -410,9 +391,8 @@
         rms += val * val;
       }
       rms = Math.sqrt(rms / SIZE);
-      if (rms < 0.008) return -1;           // slightly more sensitive
+      if (rms < 0.009) return -1;
 
-      // Find good correlation range
       let r1 = 0, r2 = SIZE - 1, thres = 0.2;
       for (let i = 0; i < SIZE / 2; i++) {
         if (Math.abs(buf[i]) < thres) { r1 = i; break; }
@@ -450,33 +430,45 @@
       return sampleRate / T0;
     }
 
-    // ========== SMOOTHING + AUTO-LOCK ==========
-    function getStablePitch(rawPitch) {
+    function getStablePitch(rawPitch, now) {
       if (rawPitch === -1) {
         recentPitches = [];
+        framesSincePluck = 0;
         return -1;
       }
 
-      recentPitches.push(rawPitch);
-      if (recentPitches.length > 6) recentPitches.shift();
+      // Detect new pluck (signal appearing after silence or big jump)
+      if (stablePitch === -1 || Math.abs(rawPitch - stablePitch) > 30) {
+        lastStrongSignalTime = now;
+        framesSincePluck = 0;
+      }
 
-      // Median filter for stability
+      framesSincePluck++;
+
+      recentPitches.push(rawPitch);
+      if (recentPitches.length > 8) recentPitches.shift();
+
+      // Ignore the first ~18–20 frames (~300ms) after a new pluck
+      if (framesSincePluck < 18) {
+        return stablePitch !== -1 ? stablePitch : -1; // hold previous or wait
+      }
+
+      // Median of recent pitches for stability
       const sorted = [...recentPitches].sort((a, b) => a - b);
-      return sorted[Math.floor(sorted.length / 2)];
+      const median = sorted[Math.floor(sorted.length / 2)];
+      stablePitch = median;
+      return median;
     }
 
     function frequencyToNote(freq) {
       let closestIdx = 0;
       let minDiff = Infinity;
 
-      // Manual target takes priority
       if (targetNote !== null) {
         closestIdx = targetNote;
       } else if (lockedNote !== null && Date.now() < lockUntil) {
-        // Stay locked for a short time
         closestIdx = lockedNote;
       } else {
-        // Find closest
         for (let i = 0; i < currentNotes.length; i++) {
           const diff = Math.abs(Math.log2(freq / currentNotes[i].freq));
           if (diff < minDiff) {
@@ -484,11 +476,9 @@
             closestIdx = i;
           }
         }
-
-        // Auto-lock if the note is reasonably close
-        if (minDiff < 0.12) {           // roughly within ~1.5 semitones
+        if (minDiff < 0.11) {
           lockedNote = closestIdx;
-          lockUntil = Date.now() + 1800; // lock for 1.8 seconds
+          lockUntil = Date.now() + 2200;
         }
       }
 
@@ -497,11 +487,11 @@
       return { ...note, cents, index: closestIdx };
     }
 
-    // ========== DISPLAY ==========
     function display(info, freq) {
-      // Smooth the needle
       const targetCents = Math.max(-50, Math.min(50, info.cents));
-      smoothedCents += (targetCents - smoothedCents) * 0.28;   // smoothing factor
+      // More responsive when close, smoother when far
+      const smoothFactor = Math.abs(targetCents) < 12 ? 0.38 : 0.22;
+      smoothedCents += (targetCents - smoothedCents) * smoothFactor;
 
       const absCents = Math.abs(info.cents);
 
@@ -511,12 +501,11 @@
       const pct = 50 + (smoothedCents / 50) * 50;
       needle.style.left = `${pct}%`;
 
-      // Highlight the active string button
       document.querySelectorAll(".string-btn").forEach((btn, i) => {
         btn.classList.toggle("active", i === info.index && (targetNote !== null || lockedNote !== null));
       });
 
-      if (absCents < 4) {
+      if (absCents < 3.5) {
         noteEl.style.color = "#4ade80";
         needle.style.background = "#4ade80";
         statusEl.textContent = "In tune ✓";
@@ -540,8 +529,9 @@
       const buffer = new Float32Array(analyser.fftSize);
       analyser.getFloatTimeDomainData(buffer);
 
+      const now = performance.now();
       const rawPitch = autoCorrelate(buffer, audioContext.sampleRate);
-      const pitch = getStablePitch(rawPitch);
+      const pitch = getStablePitch(rawPitch, now);
 
       if (pitch !== -1) {
         const noteInfo = frequencyToNote(pitch);
@@ -550,9 +540,9 @@
         statusEl.textContent = "Listening…";
         statusEl.className = "status";
         noteEl.style.color = "#fff";
-        // slowly return needle to center when silent
-        smoothedCents += (0 - smoothedCents) * 0.15;
+        smoothedCents += (0 - smoothedCents) * 0.12;
         needle.style.left = `${50 + (smoothedCents / 50) * 50}%`;
+        stablePitch = -1;
       }
 
       rafId = requestAnimationFrame(update);
